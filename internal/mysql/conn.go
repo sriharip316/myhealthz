@@ -1,10 +1,12 @@
 package mysql
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"database/sql"
 	"fmt"
+	"net"
 	"os"
 	"time"
 
@@ -12,10 +14,6 @@ import (
 
 	"github.com/sriharip316/myhealthz/internal/config"
 )
-
-// tlsConfigName is the name registered with the MySQL driver for the
-// TLS configuration built from flags.
-const tlsConfigName = "myhealthz"
 
 func buildTLSConfig(cfg *config.Config) (*tls.Config, error) {
 	switch cfg.TLSMode {
@@ -48,33 +46,51 @@ func buildTLSConfig(cfg *config.Config) (*tls.Config, error) {
 	return tlsConf, nil
 }
 
-// Open returns a connection pool for the endpoint. The database may not be
-// reachable yet; callers should Ping separately and tolerate failure.
-func Open(cfg *config.Config, ep Endpoint) (*sql.DB, error) {
+// beforeConnect decides the endpoint again before every new connection: with
+// no endpoint flag the sidecar may start before the database, when its socket
+// does not exist yet. TLS is TCP-only, so a socket connection never uses it.
+func beforeConnect(cfg *config.Config, tlsConf *tls.Config) func(context.Context, *gomysql.Config) error {
+	return func(_ context.Context, c *gomysql.Config) error {
+		ep := ResolveEndpoint(cfg)
+		c.Net, c.Addr, c.TLS = ep.Network, ep.Addr, nil
+		if ep.Network == "tcp" {
+			// The driver names the server after the address only when the
+			// pool is set up; the address is decided here, so fill it in.
+			c.TLS = tlsConf
+			if tlsConf != nil && tlsConf.ServerName == "" && !tlsConf.InsecureSkipVerify {
+				c.TLS = tlsConf.Clone()
+				c.TLS.ServerName, _, _ = net.SplitHostPort(c.Addr)
+			}
+		}
+		return nil
+	}
+}
+
+// Open returns a connection pool. The database may not be reachable yet;
+// callers should Ping separately and tolerate failure.
+func Open(cfg *config.Config) (*sql.DB, error) {
 	mc := gomysql.NewConfig()
 	mc.User = cfg.User
 	mc.Passwd = cfg.Password
-	mc.Net = ep.Network
-	mc.Addr = ep.Addr
 	mc.Timeout = cfg.ConnectTimeout
 	mc.ReadTimeout = cfg.QueryTimeout
 	mc.WriteTimeout = cfg.QueryTimeout
-	if ep.Network == "tcp" {
-		tlsConf, err := buildTLSConfig(cfg)
+	var tlsConf *tls.Config
+	if cfg.Socket == "" { // TLS is TCP-only; -socket never uses it
+		var err error
+		tlsConf, err = buildTLSConfig(cfg)
 		if err != nil {
 			return nil, err
 		}
-		if tlsConf != nil {
-			if err := gomysql.RegisterTLSConfig(tlsConfigName, tlsConf); err != nil {
-				return nil, fmt.Errorf("register TLS config: %w", err)
-			}
-			mc.TLSConfig = tlsConfigName
-		}
 	}
-	db, err := sql.Open("mysql", mc.FormatDSN())
+	if err := mc.Apply(gomysql.BeforeConnect(beforeConnect(cfg, tlsConf))); err != nil {
+		return nil, err
+	}
+	conn, err := gomysql.NewConnector(mc)
 	if err != nil {
 		return nil, err
 	}
+	db := sql.OpenDB(conn)
 	// Health checks are cheap and frequent; a tiny pool is plenty.
 	db.SetMaxOpenConns(2)
 	db.SetMaxIdleConns(1)

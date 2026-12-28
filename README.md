@@ -69,7 +69,10 @@ is given):
 4. **TLS (optional, TCP only)** — `-tls true|skip-verify`, `-tls-ca-file`,
    `-tls-server-name`, `-tls-cert-file`/`-tls-key-file` (mutual TLS)
 
-The chosen endpoint and its source are logged at startup.
+The chosen endpoint and its source are logged at startup. Without endpoint
+flags the choice is made again before every new database connection, so a
+socket that appears after startup (sidecar started before the database) is
+picked up.
 
 ### Flags
 

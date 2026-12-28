@@ -40,7 +40,7 @@ func run(args []string) error {
 	ep := mysql.ResolveEndpoint(cfg)
 	log.Printf("myhealthz: checking %s (chosen via %s)", ep, ep.Source)
 
-	db, err := mysql.Open(cfg, ep)
+	db, err := mysql.Open(cfg)
 	if err != nil {
 		return err
 	}
