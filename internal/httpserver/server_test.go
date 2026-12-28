@@ -1,23 +1,38 @@
 package httpserver
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/sriharip316/myhealthz/internal/mysql"
 )
 
 type fakeProvider struct {
+	mu    sync.Mutex
 	facts *mysql.Facts
 	err   error
 }
 
 func (p *fakeProvider) Facts(ctx context.Context) (*mysql.Facts, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	return p.facts, p.err
+}
+
+// answer changes what the provider returns, between requests.
+func (p *fakeProvider) answer(facts *mysql.Facts, err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.facts, p.err = facts, err
 }
 
 func newTestServer(p FactsProvider) *httptest.Server {
@@ -172,7 +187,8 @@ func TestAuxEndpoints(t *testing.T) {
 	ts := newTestServer(&fakeProvider{facts: &mysql.Facts{ConnectedReplicas: 1}})
 	defer ts.Close()
 
-	for path, wantCode := range map[string]int{"/healthz": 200, "/": 200, "/nope": 404} {
+	// No index page: only the documented endpoints answer 200.
+	for path, wantCode := range map[string]int{"/healthz": 200, "/": 404, "/nope": 404} {
 		resp, err := http.Get(ts.URL + path)
 		if err != nil {
 			t.Fatal(err)
@@ -181,5 +197,46 @@ func TestAuxEndpoints(t *testing.T) {
 		if resp.StatusCode != wantCode {
 			t.Fatalf("%s: status = %d, want %d", path, resp.StatusCode, wantCode)
 		}
+	}
+}
+
+func TestRoleLogCarriesTheErrorReason(t *testing.T) {
+	// The log is what the person on call reads, so it must say why a node
+	// went bad — each time the reason changes, and only then.
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	p := &fakeProvider{err: fmt.Errorf("connection refused")}
+	ts := httptest.NewServer(New(p, 1, -1).Handler())
+	defer ts.Close()
+	get := func() string {
+		resp, err := http.Get(ts.URL + "/health/primary")
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		out := buf.String()
+		buf.Reset()
+		return out
+	}
+
+	if got := get(); !strings.Contains(got, `role changed "unknown" -> "error": connection refused`) {
+		t.Fatalf("first failure: log = %q, want the role change with its error", got)
+	}
+	if got := get(); got != "" {
+		t.Fatalf("same failure again: log = %q, want silence", got)
+	}
+	p.answer(nil, fmt.Errorf("access denied"))
+	if got := get(); !strings.Contains(got, "database check failed: access denied") {
+		t.Fatalf("new reason for the same role: log = %q, want the new error", got)
+	}
+	p.answer(&mysql.Facts{ConnectedReplicas: 1}, nil)
+	if got := get(); !strings.Contains(got, `role changed "error" -> "primary"`) {
+		t.Fatalf("recovery: log = %q, want the role change", got)
+	}
+	p.answer(nil, fmt.Errorf("connection refused"))
+	if got := get(); !strings.Contains(got, `role changed "primary" -> "error": connection refused`) {
+		t.Fatalf("same error after recovery: log = %q, want it logged again", got)
 	}
 }

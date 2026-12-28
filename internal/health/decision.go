@@ -17,6 +17,18 @@ type Decision struct {
 	ReplicaReasons []string `json:"replica_reasons"`
 }
 
+// Role names the verdict: "primary", "replica", or "none" when the server is
+// neither.
+func (d Decision) Role() string {
+	switch {
+	case d.Primary:
+		return "primary"
+	case d.Replica:
+		return "replica"
+	}
+	return "none"
+}
+
 // Primary: read_only/super_read_only off, replicating from nobody, and at
 // least minReplicas connected to it.
 //
@@ -45,7 +57,8 @@ func Decide(f *mysql.Facts, minReplicas, maxLagSeconds int) Decision {
 	if f.ConnectedReplicas < minReplicas {
 		d.PrimaryReasons = append(d.PrimaryReasons, fmt.Sprintf("connected replicas %d < required %d", f.ConnectedReplicas, minReplicas))
 	}
-	d.Primary = !readOnly && !f.ReplicaConfigured && f.ConnectedReplicas >= minReplicas
+	// The verdict follows the reasons: positive exactly when there are none.
+	d.Primary = len(d.PrimaryReasons) == 0
 
 	if !readOnly {
 		d.ReplicaReasons = append(d.ReplicaReasons, "read_only/super_read_only is OFF")
@@ -68,10 +81,7 @@ func Decide(f *mysql.Facts, minReplicas, maxLagSeconds int) Decision {
 			}
 		}
 	}
-	lagOK := maxLagSeconds < 0 ||
-		(f.SecondsBehindSource != nil && *f.SecondsBehindSource <= int64(maxLagSeconds))
-	d.Replica = readOnly && f.ReplicaConfigured &&
-		f.IORunning == "Yes" && f.SQLRunning == "Yes" && lagOK
+	d.Replica = len(d.ReplicaReasons) == 0
 
 	return d
 }

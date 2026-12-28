@@ -57,6 +57,9 @@ func Parse(args []string) (*Config, error) {
 	if fs.NArg() > 0 {
 		return nil, fmt.Errorf("unexpected positional arguments: %v", fs.Args())
 	}
+	if cfg.Version { // answer before validating: -version needs no valid setup
+		return cfg, nil
+	}
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}

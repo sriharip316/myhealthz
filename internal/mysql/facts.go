@@ -15,6 +15,9 @@ import (
 )
 
 // Facts is a point-in-time snapshot of the replication state of a server.
+// The replication fields fold every replication connection (a MySQL channel
+// or a MariaDB connection) into one: a thread reads "Yes" only when it runs
+// on every connection, and the lag is the largest one.
 type Facts struct {
 	ReadOnly               bool   `json:"read_only"`
 	SuperReadOnly          bool   `json:"super_read_only"`
@@ -28,7 +31,7 @@ type Facts struct {
 }
 
 // ReplicaStatus holds the replication fields myhealthz cares about, parsed
-// from SHOW REPLICA STATUS / SHOW SLAVE STATUS.
+// from one row of SHOW ... STATUS: one replication connection.
 type ReplicaStatus struct {
 	SourceHost    string
 	IORunning     string
@@ -36,19 +39,28 @@ type ReplicaStatus struct {
 	SecondsBehind *int64
 }
 
-const (
-	stmtShowReplica = "SHOW REPLICA STATUS"
-	stmtShowSlave   = "SHOW SLAVE STATUS"
+// replicaStmts lists the replication-status statements from the most to the
+// least capable, so the first one a server understands is the best it has.
+// MariaDB answers with one row per replication connection, which a replica
+// with several sources needs; MySQL has no such statement, but SHOW REPLICA
+// STATUS already returns one row per channel.
+var replicaStmts = []string{
+	"SHOW ALL REPLICAS STATUS", // MariaDB 10.5+
+	"SHOW ALL SLAVES STATUS",   // older MariaDB
+	"SHOW REPLICA STATUS",      // MySQL 8.0.22+
+	"SHOW SLAVE STATUS",        // older MySQL
+}
 
-	// One dump thread per connected replica, on both MySQL and MariaDB.
-	countReplicasSQL = "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE COMMAND LIKE 'Binlog Dump%'"
-)
+// One dump thread per connected replica, on both MySQL and MariaDB.
+const countReplicasSQL = "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE COMMAND LIKE 'Binlog Dump%'"
 
 // Collector gathers Facts from a server on demand.
 type Collector struct {
 	db           *sql.DB
 	queryTimeout time.Duration
-	replicaStmt  atomic.Value // string
+	// replicaStmt is the index into replicaStmts of the first statement the
+	// server understands; it only ever moves toward less capable statements.
+	replicaStmt atomic.Int32
 	// superROUnknownLog and zeroReplicasWarned gate one-time log lines.
 	superROUnknownLog  atomic.Bool
 	zeroReplicasWarned atomic.Bool
@@ -56,9 +68,7 @@ type Collector struct {
 
 // NewCollector wraps a *sql.DB opened with Open.
 func NewCollector(db *sql.DB, queryTimeout time.Duration) *Collector {
-	c := &Collector{db: db, queryTimeout: queryTimeout}
-	c.replicaStmt.Store(stmtShowReplica)
-	return c
+	return &Collector{db: db, queryTimeout: queryTimeout}
 }
 
 // Facts runs every check query and returns the snapshot, or the first error.
@@ -74,12 +84,13 @@ func (c *Collector) Facts(ctx context.Context) (*Facts, error) {
 	if err != nil {
 		return nil, fmt.Errorf("replica status: %w", wrapReplicaStatusErr(err))
 	}
-	if rs != nil {
+	if len(rs) > 0 {
 		f.ReplicaConfigured = true
-		f.SourceHost = rs.SourceHost
-		f.IORunning = rs.IORunning
-		f.SQLRunning = rs.SQLRunning
-		f.SecondsBehindSource = rs.SecondsBehind
+		folded := foldReplicaStatus(rs)
+		f.SourceHost = folded.SourceHost
+		f.IORunning = folded.IORunning
+		f.SQLRunning = folded.SQLRunning
+		f.SecondsBehindSource = folded.SecondsBehind
 	}
 	if err := c.db.QueryRowContext(ctx, countReplicasSQL).Scan(&f.ConnectedReplicas); err != nil {
 		return nil, fmt.Errorf("connected replicas: %w", err)
@@ -121,20 +132,12 @@ func (c *Collector) collectReadOnly(ctx context.Context, f *Facts) error {
 	return nil
 }
 
-// replicaStatus returns nil (and no error) when the server has no replica
-// configuration at all.
-func (c *Collector) replicaStatus(ctx context.Context) (*ReplicaStatus, error) {
-	stmt := c.replicaStmt.Load().(string)
-	rows, err := c.db.QueryContext(ctx, stmt)
+// replicaStatus returns every replication connection the server has, or none
+// when it is not configured as a replica.
+func (c *Collector) replicaStatus(ctx context.Context) ([]*ReplicaStatus, error) {
+	rows, err := c.replicaRows(ctx)
 	if err != nil {
-		if isMySQLError(err, 1064) && stmt == stmtShowReplica { // ER_PARSE_ERROR
-			c.replicaStmt.Store(stmtShowSlave)
-			log.Printf("myhealthz: SHOW REPLICA STATUS unsupported; falling back to SHOW SLAVE STATUS")
-			rows, err = c.db.QueryContext(ctx, stmtShowSlave)
-		}
-		if err != nil {
-			return nil, err
-		}
+		return nil, err
 	}
 	defer rows.Close()
 
@@ -147,17 +150,34 @@ func (c *Collector) replicaStatus(ctx context.Context) (*ReplicaStatus, error) {
 	for i := range raw {
 		scan[i] = &raw[i]
 	}
-	if !rows.Next() {
-		return nil, rows.Err() // no row: not configured as a replica
+	var all []*ReplicaStatus
+	for rows.Next() {
+		if err := rows.Scan(scan...); err != nil {
+			return nil, err
+		}
+		all = append(all, parseReplicaStatus(cols, raw))
 	}
-	if err := rows.Scan(scan...); err != nil {
-		return nil, err
+	return all, rows.Err()
+}
+
+// replicaRows runs the first statement in replicaStmts the server
+// understands, and remembers it so the others are tried only once.
+func (c *Collector) replicaRows(ctx context.Context) (*sql.Rows, error) {
+	i := int(c.replicaStmt.Load())
+	for {
+		rows, err := c.db.QueryContext(ctx, replicaStmts[i])
+		if err != nil && isMySQLError(err, 1064) && i+1 < len(replicaStmts) { // ER_PARSE_ERROR
+			c.replicaStmt.Store(int32(i + 1))
+			log.Printf("myhealthz: %s unsupported; falling back to %s", replicaStmts[i], replicaStmts[i+1])
+			i++
+			continue
+		}
+		return rows, err
 	}
-	return parseReplicaStatus(cols, raw), nil
 }
 
 // parseReplicaStatus maps a result row to ReplicaStatus. MariaDB keeps the
-// Master_*/Slave_* column names in SHOW REPLICA STATUS while MySQL 8.0.22+
+// Master_*/Slave_* column names in every variant while MySQL 8.0.22+
 // renamed them to Source_*/Replica_*, so both families are accepted and
 // columns are looked up by name, never by position.
 func parseReplicaStatus(cols []string, vals []sql.RawBytes) *ReplicaStatus {
@@ -188,7 +208,54 @@ func parseReplicaStatus(cols []string, vals []sql.RawBytes) *ReplicaStatus {
 	return rs
 }
 
+// foldReplicaStatus reduces every replication connection to the one set of
+// fields the decision uses. A replica is healthy only when all of its
+// connections are: any thread that is not running shows through, and the lag
+// is unknown when any connection's is. A single connection yields itself.
+func foldReplicaStatus(all []*ReplicaStatus) ReplicaStatus {
+	folded := ReplicaStatus{IORunning: "Yes", SQLRunning: "Yes"}
+	var hosts []string
+	var maxLag int64
+	lagKnown := true
+	for _, rs := range all {
+		if rs.SourceHost != "" {
+			hosts = append(hosts, rs.SourceHost)
+		}
+		folded.IORunning = stoppedThread(folded.IORunning, rs.IORunning)
+		folded.SQLRunning = stoppedThread(folded.SQLRunning, rs.SQLRunning)
+		if rs.SecondsBehind == nil {
+			lagKnown = false
+		} else {
+			maxLag = max(maxLag, *rs.SecondsBehind)
+		}
+	}
+	folded.SourceHost = strings.Join(hosts, ", ")
+	if lagKnown {
+		folded.SecondsBehind = &maxLag
+	}
+	return folded
+}
+
+// stoppedThread keeps the first thread state that is not "Yes", so the
+// reason names the connection that is broken.
+func stoppedThread(current, next string) string {
+	if current != "Yes" {
+		return current
+	}
+	return next
+}
+
 func isMySQLError(err error, number uint16) bool {
 	var myErr *gomysql.MySQLError
 	return errors.As(err, &myErr) && myErr.Number == number
+}
+
+// wrapReplicaStatusErr annotates an access-denied error from the replication
+// status statement with the required-privilege remediation, so the hint
+// travels with every 503 response and log line; other errors pass through.
+func wrapReplicaStatusErr(err error) error {
+	if isMySQLError(err, 1227) { // ER_SPECIFIC_ACCESS_DENIED_ERROR
+		return fmt.Errorf("monitor user cannot read replication status; needs REPLICATION CLIENT (all MySQL, MariaDB before 10.5) or REPLICA MONITOR (MariaDB 10.5+): %w", err)
+	}
+	return err
 }

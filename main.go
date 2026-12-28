@@ -52,16 +52,10 @@ func run(args []string) error {
 	defer cancel()
 	if err := db.PingContext(pingCtx); err != nil {
 		// Not fatal: the sidecar should come up before the database and
-		// report 503 until the checks succeed. The privilege preflight is
-		// skipped; per-request errors carry the same remediation hints.
+		// report 503 until the checks succeed.
 		log.Printf("myhealthz: warning: database not reachable yet (%v); serving 503s until it is", err)
 	} else {
 		log.Printf("myhealthz: database reachable")
-		preCtx, preCancel := context.WithTimeout(context.Background(), cfg.QueryTimeout)
-		defer preCancel()
-		if err := collector.CheckPrivileges(preCtx); err != nil {
-			log.Printf("myhealthz: WARNING: monitor user privileges incomplete: %v", err)
-		}
 	}
 
 	// ReadTimeout/WriteTimeout/IdleTimeout are required alongside

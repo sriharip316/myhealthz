@@ -35,21 +35,29 @@ Responses are JSON and include the reasons behind the verdict:
 ```
 
 Role transitions are logged, so a switchover is visible in `podman logs`.
+A failing check is logged with its error, each time the error changes.
 
 ## Roles
 
 **Primary** — all of:
 
 - `read_only` / `super_read_only` is **off**
-- not replicating from anyone (no `SHOW REPLICA STATUS` row)
+- not replicating from anyone (no replication connection configured)
 - at least `-min-replicas` replicas connected to it (default 1; counted as
   `Binlog Dump%` threads in the processlist)
+
+That count is a count of threads, not of servers: a tool that streams the
+binlog (change-data capture, point-in-time backups) holds the same thread
+and counts as a replica, so `-min-replicas` does not prove a real replica
+is attached.
 
 **Replica** — all of:
 
 - `read_only` / `super_read_only` is **on**
-- replication configured **and both threads running** (`IO` + `SQL`)
-- within `-max-lag` seconds of the source (check disabled by default)
+- replication configured, with **both threads running** (`IO` + `SQL`) on
+  every replication connection (a replica with several sources must be
+  healthy on all of them)
+- within `-max-lag` seconds of every source (check disabled by default)
 
 Anything else — a demoted old primary, a promoted node whose replicas
 haven't reconnected yet, a replica with a stopped thread — is **neither**
@@ -109,11 +117,12 @@ Grant these before starting myhealthz — MariaDB evaluates some
 privileges per connection, so grants may not apply to already-open
 connections.)
 
-myhealthz validates these privileges once at startup (when the database
-is already reachable) and logs remediation hints if they are missing.
-Until the grants are fixed, the health endpoints return 503 with the
-same hint; once granted, connections pick the new privileges up within
-their connection lifetime (5 minutes).
+Without `REPLICA MONITOR` / `REPLICATION CLIENT` every check fails: the
+health endpoints return 503 and both the body and the log name the missing
+privilege. Without `PROCESS` the connected-replica count is always 0, and a
+writable server that is not a replica logs a warning about it once. Once
+granted, connections pick the new privileges up within their connection
+lifetime (5 minutes).
 
 ## MySQL vs MariaDB compatibility
 
@@ -122,8 +131,11 @@ their connection lifetime (5 minutes).
   treated as off. Plain `read_only` never stops `SUPER` users from
   writing on MariaDB (or MySQL) — treat it as an advisory role signal,
   not a write-enforcement boundary.
-- `SHOW REPLICA STATUS` is tried first and falls back to
-  `SHOW SLAVE STATUS` on a syntax error (old servers).
+- MariaDB: `SHOW ALL REPLICAS STATUS` (`SHOW ALL SLAVES STATUS` on servers
+  before 10.5) lists every replication connection. MySQL: `SHOW REPLICA
+STATUS` (`SHOW SLAVE STATUS` before 8.0.22) lists every channel. Every
+  row must be healthy for `/health/replica` to answer 200, so a replica
+  with several sources is checked on all of them.
 - Replica status columns are looked up **by name**, accepting both the
   MariaDB (`Master_Host`, `Slave_IO_Running`, ...) and MySQL 8.0.22+
   (`Source_Host`, `Replica_IO_Running`, ...) families.
@@ -164,6 +176,61 @@ SQL queries, so the two backends together put ~16 queries/s on every
 database. That is deliberately aggressive for a laptop demo — **do not
 copy it to production**. Use a longer interval (e.g. `inter 2s`–`5s`)
 and size `fall`/`rise` to match your switchover SLA.
+
+**The first interval after HAProxy starts or reloads:** HAProxy treats
+**every server as UP in every backend** until its first check result, and
+each server's first check is randomly delayed by up to `inter`. So for up
+to one interval (500 ms here) after HAProxy starts, a zero-downtime reload
+(`-sf`) included, the write backend still hands connections to the
+replicas. Verified on HAProxy 3.1; no configuration option to start
+servers DOWN was found. The health checks cannot prevent it, so for real
+traffic:
+
+- Give the application's write user no `SUPER` (and turn on
+  `super_read_only` on MySQL), so a write that reaches a replica in that
+  window fails with an error instead of being applied there. On MariaDB,
+  plain `read_only` does not stop `SUPER` users.
+- Retry a failed write once or twice on the client; the window is shorter
+  than one check interval.
+- Reload or restart HAProxy only while the primary is not changing. If the
+  same server is primary before and after, the window is harmless.
+
+**Closing the window with a state file:** HAProxy can apply the previous
+process's UP/DOWN states before it serves anything
+(`load-server-state-from-file`). It does not write that file itself, so
+dump it from the running process right before every reload:
+
+```
+global
+  stats socket /run/haproxy.sock mode 600 level admin
+  server-state-file /run/haproxy-server-state
+
+defaults
+  load-server-state-from-file global
+```
+
+```console
+$ echo "show servers state" | socat stdio /run/haproxy.sock > /run/haproxy-server-state
+$ haproxy -f /etc/haproxy/haproxy.cfg -sf <pid of the old master process>
+```
+
+Measured on HAProxy 3.1 with the demo's topology:
+
+- **Reload with a fresh dump:** no window, 4 of 4 runs.
+- **Restart with the file still on disk:** the correct pool from the first
+  40 ms, 3 of 3 runs.
+- **Stale file** (the primary changed since the dump): the write backend is
+  **empty** for up to `rise` × `inter` (about 750 ms here) until the real
+  primary passes its checks, and in 1 of 3 runs the server the file wrongly
+  calls UP stayed in the write backend for about 40 ms. A stale file fails
+  closed, briefly; the database-side rules above still apply.
+- **First start with no file:** the full window described above.
+
+HAProxy logs `server-state partially applied ... agent checks are not
+enabled` for every server after such a reload; that warning is harmless.
+
+The demo's `setup` does not use the state file: it waits for HAProxy's own
+view (its stats page) to match the topology before it sends the first write.
 
 ## Install
 

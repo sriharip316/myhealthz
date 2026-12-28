@@ -24,6 +24,7 @@ type Server struct {
 	maxLag      int
 	mu          sync.Mutex
 	lastRole    string
+	lastErr     string // error text behind the current "error" role
 }
 
 // New builds a Server. minReplicas and maxLag mirror the -min-replicas and
@@ -39,7 +40,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/health/replica", s.handleHealth("replica"))
 	mux.HandleFunc("/status", s.handleStatus)
 	mux.HandleFunc("/healthz", s.handleHealthz)
-	mux.HandleFunc("/", s.handleIndex)
 	return mux
 }
 
@@ -74,7 +74,7 @@ func (s *Server) handleHealth(endpoint string) http.HandlerFunc {
 		w.Header().Set("Content-Type", "application/json")
 		facts, err := s.provider.Facts(r.Context())
 		if err != nil {
-			s.noteRole("error")
+			s.noteRole("error", err.Error())
 			writeJSON(w, http.StatusServiceUnavailable, HealthResponse{
 				OK:       false,
 				Endpoint: endpoint,
@@ -94,14 +94,8 @@ func (s *Server) handleHealth(endpoint string) http.HandlerFunc {
 		if endpoint == "replica" {
 			ok, reasons = d.Replica, d.ReplicaReasons
 		}
-		role := "none"
-		switch {
-		case d.Primary:
-			role = "primary"
-		case d.Replica:
-			role = "replica"
-		}
-		s.noteRole(role)
+		role := d.Role()
+		s.noteRole(role, "")
 		code := http.StatusOK
 		if !ok {
 			code = http.StatusServiceUnavailable
@@ -127,14 +121,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	d := health.Decide(facts, s.minReplicas, s.maxLag)
 	resp.OK = d.Primary || d.Replica
-	switch {
-	case d.Primary:
-		resp.Role = "primary"
-	case d.Replica:
-		resp.Role = "replica"
-	default:
-		resp.Role = "none"
-	}
+	resp.Role = d.Role()
 	resp.Decision = &d
 	resp.Facts = facts
 	writeJSON(w, http.StatusOK, resp)
@@ -145,26 +132,25 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != "/" {
-		http.NotFound(w, r)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	writeJSON(w, http.StatusOK, map[string]any{
-		"service":   "myhealthz",
-		"endpoints": []string{"/health/primary", "/health/replica", "/status", "/healthz"},
-	})
-}
-
 // noteRole logs role transitions so switchover progress is visible in logs.
-func (s *Server) noteRole(role string) {
+// It also logs the error behind a failing check — on the first failure and
+// whenever the error changes — because the HTTP body is not what the person
+// on call reads.
+func (s *Server) noteRole(role, errText string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if role != s.lastRole {
-		log.Printf("myhealthz: role changed %q -> %q", s.lastRole, role)
-		s.lastRole = role
+	if role == s.lastRole && errText == s.lastErr {
+		return
 	}
+	switch {
+	case role == s.lastRole:
+		log.Printf("myhealthz: database check failed: %s", errText)
+	case errText != "":
+		log.Printf("myhealthz: role changed %q -> %q: %s", s.lastRole, role, errText)
+	default:
+		log.Printf("myhealthz: role changed %q -> %q", s.lastRole, role)
+	}
+	s.lastRole, s.lastErr = role, errText
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

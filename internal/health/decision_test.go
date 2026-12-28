@@ -123,6 +123,15 @@ func TestDecide(t *testing.T) {
 			if d.Replica != tt.wantReplica {
 				t.Errorf("Replica = %v, want %v (reasons: %v)", d.Replica, tt.wantReplica, d.ReplicaReasons)
 			}
+			wantRole := "none"
+			if tt.wantPrimary {
+				wantRole = "primary"
+			} else if tt.wantReplica {
+				wantRole = "replica"
+			}
+			if got := d.Role(); got != wantRole {
+				t.Errorf("Role() = %q, want %q", got, wantRole)
+			}
 			if tt.wantReasonIn != "" {
 				reasons := d.PrimaryReasons
 				if !tt.reasonOnPrimary {

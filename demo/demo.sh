@@ -9,7 +9,7 @@
 #   demo.sh switchover  promote db2, repoint db3, rejoin db1 as replica
 #   demo.sh verify      automated E2E assertions (fresh setup + switchover)
 #   demo.sh demo        setup + status + switchover + status
-#   demo.sh teardown    remove all containers and the network
+#   demo.sh teardown    remove all containers, their volumes and the network
 #
 # Topology:
 #   db1 (primary) <- db2, db3 (replicas)     HAProxy: :3307 write, :3308 read
@@ -106,6 +106,27 @@ wait_route() { # wait_route <port> <expected-host> [timeout-seconds]
     sleep 0.5
   done
   note "port $port routes to $want"
+}
+
+wait_pool() { # wait_pool <backend> <server>...  until exactly these servers are UP in HAProxy
+  # HAProxy marks every server UP until its first check (up to -inter after
+  # it starts), so right after startup the write port still reaches replicas.
+  local backend=$1 want up deadline=$((SECONDS + 30))
+  shift
+  want=$(printf '%s\n' "$@" | sort)
+  while :; do
+    up=$(curl -s --max-time 2 "http://127.0.0.1:$STATS_PORT/;csv" 2>/dev/null |
+      awk -F, -v b="$backend" '$1 == b && $2 !~ /BACKEND|FRONTEND/ && $18 ~ /^UP/ {print $2}' | sort || true)
+    if [ "$up" = "$want" ]; then
+      note "HAProxy $backend: ${want//$'\n'/ } up"
+      return 0
+    fi
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      fail "HAProxy $backend up: [${up//$'\n'/ }], want [${want//$'\n'/ }] (stats: http://127.0.0.1:$STATS_PORT)"
+      return 1
+    fi
+    sleep 0.2
+  done
 }
 
 wait_for() { # wait_for <node> <path> <expected-code> [description] [timeout-seconds]
@@ -232,8 +253,8 @@ setup() {
     fi
   done
 
-  say "Building $IMAGE (skipped if it already exists)"
-  podman image exists "$IMAGE" || make -C "$ROOT_DIR" image
+  say "Building $IMAGE"
+  make -C "$ROOT_DIR" image
 
   say "Creating podman network $NET"
   podman network exists "$NET" 2>/dev/null || podman network create "$NET"
@@ -274,8 +295,10 @@ setup() {
     -v "$SCRIPT_DIR/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro" \
     "$HAPROXY_IMAGE" >/dev/null
 
-  say "Waiting for db1 /health/primary = 200 (requires >= 1 connected replica)"
+  say "Waiting for HAProxy health checks (db1 takes writes; db2, db3 take reads)"
   wait_for db1 health/primary 200 "db1 /health/primary"
+  wait_pool mysql-write db1
+  wait_pool mysql-read db2 db3
 
   say "Writing demo data through the HAProxy write port"
   qwrite "CREATE DATABASE IF NOT EXISTS demo;
@@ -367,7 +390,6 @@ verify() {
   setup
 
   say "verify: initial topology (db1 primary, db2/db3 replicas)"
-  wait_route "$WRITE_PORT" db1 # let HAProxy finish its first check cycles
   assert_code "db1 /health/primary" "$(probe db1 health/primary)" 200
   assert_code "db1 /health/replica" "$(probe db1 health/replica)" 503
   assert_code "db2 /health/primary" "$(probe db2 health/primary)" 503
@@ -429,7 +451,7 @@ teardown() {
   # retry until the containers are really gone.
   local attempt
   for attempt in 1 2 3 4 5; do
-    if podman rm -f --ignore "${ALL_CONTAINERS[@]}" >/dev/null 2>&1; then break; fi
+    if podman rm -f -v --ignore "${ALL_CONTAINERS[@]}" >/dev/null 2>&1; then break; fi
     if ! any_left; then break; fi
     note "cleanup retry $attempt/5"
     sleep 2
